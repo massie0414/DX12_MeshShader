@@ -1,0 +1,5 @@
+# テキストファイルはリポジトリ内では LF、作業ツリーでは CRLF (Windows / Visual Studio 向け)
+* text=auto eol=crlf
+
+*.png binary
+*.jpg binary
