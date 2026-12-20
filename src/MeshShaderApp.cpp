@@ -14,6 +14,7 @@
 #include <cstring>
 #include <format>
 #include <iterator>
+#include <utility>
 
 // Visual Studio の HLSL コンパイラ (FxCompile) がビルド時に生成するヘッダー。
 // コンパイル済みシェーダーのバイトコードが配列として入っている。
@@ -28,12 +29,10 @@ namespace
 {
 
 // ---- シーンのパラメータ -------------------------------------------------------
-constexpr uint32_t kKnotP           = 2;        // トーラス結び目の (p, q)
-constexpr uint32_t kKnotQ           = 3;
-constexpr uint32_t kTubularSegments = 512;      // 結び目に沿った分割数
-constexpr uint32_t kRadialSegments  = 64;       // チューブ断面の分割数
-constexpr float    kKnotScale       = 0.5f;
-constexpr float    kTubeRadius      = 0.35f;
+// 描画する形。インスタンスごとにどれか 1 つを使う（InstanceParams::meshIndex）。
+constexpr uint32_t    kMeshCount             = 4;
+constexpr const char* kMeshNames[kMeshCount] = { "Sphere", "RoundedCube", "Capsule", "Torus" };
+constexpr uint32_t    kTrianglesPerMesh      = 65536;   // 1 メッシュあたりの三角形数の目安
 
 constexpr uint32_t kGridSize        = 8;        // kGridSize x kGridSize 個のインスタンスを並べる
 constexpr float    kGridSpacing     = 4.5f;
@@ -56,7 +55,7 @@ constexpr wchar_t kHelpText[] =
     L"2\t法線コーン (背面) カリングの ON / OFF\n"
     L"F\tカリング用カメラを固定する\n"
     L"\t(固定してからカメラを回すと、カリングされた部分が見える)\n"
-    L"C\t色分けの切り替え (メッシュレットごと / インスタンスごと)\n"
+    L"C\t色分けの切り替え (物体ごとの色 / メッシュレットごとの色)\n"
     L"W\tワイヤーフレームの ON / OFF\n"
     L"P\tアニメーションの一時停止\n"
     L"V\t垂直同期の ON / OFF\n"
@@ -156,6 +155,18 @@ XMFLOAT4 HsvToLinearColor(float h, float s, float v)
     const float b = std::clamp(2.0f - std::fabs(h * 6.0f - 4.0f), 0.0f, 1.0f);
     auto toLinear = [&](float c) { return std::pow(v * ((c - 1.0f) * s + 1.0f), 2.2f); };
     return XMFLOAT4(toLinear(r), toLinear(g), toLinear(b), 1.0f);
+}
+
+// meshIndex 番目の形のメッシュを生成する（大きさはどれも半径 1.5 前後にそろえてある）
+MeshData CreateSceneMesh(uint32_t meshIndex)
+{
+    switch (meshIndex)
+    {
+    case 0:  return CreateRoundedBox(XMFLOAT3(0.0f, 0.0f, 0.0f), 1.45f, kTrianglesPerMesh);     // 球
+    case 1:  return CreateRoundedBox(XMFLOAT3(0.75f, 0.75f, 0.75f), 0.45f, kTrianglesPerMesh);  // 角の丸い立方体
+    case 2:  return CreateRoundedBox(XMFLOAT3(0.0f, 0.8f, 0.0f), 0.75f, kTrianglesPerMesh);     // カプセル
+    default: return CreateTorus(1.15f, 0.5f, 256, 128);                                         // トーラス
+    }
 }
 
 // 毎回同じ並びになる簡易乱数 (xorshift32)。[0, 1) を返す。
@@ -481,6 +492,18 @@ void MeshShaderApp::CreateInstances()
     uint32_t randomState = 0x9E3779B9u;
     const float center = static_cast<float>(kGridSize - 1) * 0.5f;
 
+    // 形は全種類が同じ数ずつになるように割り当て、並び順だけをばらばらにする（Fisher-Yates シャッフル）
+    std::vector<uint32_t> meshIndices(kGridSize * kGridSize);
+    for (size_t i = 0; i < meshIndices.size(); ++i)
+    {
+        meshIndices[i] = static_cast<uint32_t>(i % kMeshCount);
+    }
+    for (size_t i = meshIndices.size() - 1; i > 0; --i)
+    {
+        const size_t j = static_cast<size_t>(NextRandom(randomState) * static_cast<float>(i + 1));
+        std::swap(meshIndices[i], meshIndices[std::min(j, i)]);
+    }
+
     m_instances.resize(kGridSize * kGridSize);
     for (uint32_t z = 0; z < kGridSize; ++z)
     {
@@ -489,8 +512,9 @@ void MeshShaderApp::CreateInstances()
             const uint32_t  index = z * kGridSize + x;
             InstanceParams& p     = m_instances[index];
 
-            p.position = XMFLOAT3((static_cast<float>(x) - center) * kGridSpacing, 0.0f,
-                                  (static_cast<float>(z) - center) * kGridSpacing);
+            p.meshIndex = meshIndices[index];
+            p.position  = XMFLOAT3((static_cast<float>(x) - center) * kGridSpacing, 0.0f,
+                                   (static_cast<float>(z) - center) * kGridSpacing);
 
             const XMVECTOR axis = XMVectorSet(NextRandom(randomState) * 2.0f - 1.0f,
                                               NextRandom(randomState) * 2.0f - 1.0f + 0.5f,
@@ -537,27 +561,68 @@ void MeshShaderApp::CreateFrameResources()
 
 void MeshShaderApp::CreateMeshResources()
 {
-    // ---- 1. メッシュを生成し、メッシュレットに分割する（CPU）----
-    const MeshData mesh = CreateTorusKnot(kKnotP, kKnotQ, kTubularSegments, kRadialSegments, kKnotScale, kTubeRadius);
+    // ---- 1. 形ごとにメッシュを生成し、メッシュレットに分割する（CPU）----
+    // すべての形のデータを 1 本ずつのバッファに続けて入れ、形ごとにメッシュレットの範囲を覚えておく。
+    std::vector<shader::Vertex>        vertices;
+    std::vector<shader::Meshlet>       meshlets;
+    std::vector<shader::MeshletBounds> bounds;
+    std::vector<uint32_t>              uniqueVertexIndices;
+    std::vector<uint32_t>              primitiveIndices;
 
-    const auto        buildStart = std::chrono::steady_clock::now();
-    const MeshletData meshlet    = BuildMeshlets(mesh.vertices, mesh.indices);
-    const auto        buildEnd   = std::chrono::steady_clock::now();
+    m_meshes.resize(kMeshCount);
+    for (uint32_t m = 0; m < kMeshCount; ++m)
+    {
+        const MeshData mesh = CreateSceneMesh(m);
 
-    m_meshletCount  = static_cast<uint32_t>(meshlet.meshlets.size());
-    m_triangleCount = static_cast<uint32_t>(mesh.indices.size() / 3);
+        const auto        buildStart = std::chrono::steady_clock::now();
+        const MeshletData meshlet    = BuildMeshlets(mesh.vertices, mesh.indices);
+        const auto        buildEnd   = std::chrono::steady_clock::now();
 
-    // 分割結果をデバッガーの出力ウィンドウに表示する
-    const auto coneCount = std::count_if(meshlet.bounds.begin(), meshlet.bounds.end(),
-                                         [](const shader::MeshletBounds& b) { return b.coneCutoff <= 1.0f; });
-    OutputDebugStringA(std::format("[Meshlet] vertices={} triangles={} meshlets={} (avg {:.1f} vertices, {:.1f} triangles / meshlet), "
-                                   "normal cone={}/{}, build {:.1f} ms\n",
-                                   mesh.vertices.size(), m_triangleCount, m_meshletCount,
-                                   static_cast<double>(meshlet.uniqueVertexIndices.size()) / m_meshletCount,
-                                   static_cast<double>(meshlet.primitiveIndices.size()) / m_meshletCount,
-                                   coneCount, m_meshletCount,
-                                   std::chrono::duration<double, std::milli>(buildEnd - buildStart).count())
-                           .c_str());
+        MeshInfo& info     = m_meshes[m];
+        info.meshletOffset = static_cast<uint32_t>(meshlets.size());
+        info.meshletCount  = static_cast<uint32_t>(meshlet.meshlets.size());
+        info.triangleCount = static_cast<uint32_t>(mesh.indices.size() / 3);
+
+        // 頂点番号とオフセットを、まとめたバッファの中での位置にずらして追加する
+        const uint32_t baseVertex    = static_cast<uint32_t>(vertices.size());
+        const uint32_t baseUnique    = static_cast<uint32_t>(uniqueVertexIndices.size());
+        const uint32_t basePrimitive = static_cast<uint32_t>(primitiveIndices.size());
+
+        vertices.insert(vertices.end(), mesh.vertices.begin(), mesh.vertices.end());
+        for (uint32_t vertexIndex : meshlet.uniqueVertexIndices)
+        {
+            uniqueVertexIndices.push_back(baseVertex + vertexIndex);
+        }
+        primitiveIndices.insert(primitiveIndices.end(), meshlet.primitiveIndices.begin(), meshlet.primitiveIndices.end());  // ローカル番号なのでそのまま
+        for (shader::Meshlet entry : meshlet.meshlets)
+        {
+            entry.vertexOffset    += baseUnique;
+            entry.primitiveOffset += basePrimitive;
+            meshlets.push_back(entry);
+        }
+        bounds.insert(bounds.end(), meshlet.bounds.begin(), meshlet.bounds.end());
+
+        // 分割結果をデバッガーの出力ウィンドウに表示する
+        const auto coneCount = std::count_if(meshlet.bounds.begin(), meshlet.bounds.end(),
+                                             [](const shader::MeshletBounds& b) { return b.coneCutoff <= 1.0f; });
+        OutputDebugStringA(std::format("[Meshlet] {}: vertices={} triangles={} meshlets={} (avg {:.1f} vertices, {:.1f} triangles / meshlet), "
+                                       "normal cone={}/{}, build {:.1f} ms\n",
+                                       kMeshNames[m], mesh.vertices.size(), info.triangleCount, info.meshletCount,
+                                       static_cast<double>(meshlet.uniqueVertexIndices.size()) / info.meshletCount,
+                                       static_cast<double>(meshlet.primitiveIndices.size()) / info.meshletCount,
+                                       coneCount, info.meshletCount,
+                                       std::chrono::duration<double, std::milli>(buildEnd - buildStart).count())
+                               .c_str());
+    }
+
+    // 全インスタンスの合計（ウィンドウタイトルの表示用）
+    m_totalMeshlets  = 0;
+    m_totalTriangles = 0;
+    for (const InstanceParams& instance : m_instances)
+    {
+        m_totalMeshlets  += m_meshes[instance.meshIndex].meshletCount;
+        m_totalTriangles += m_meshes[instance.meshIndex].triangleCount;
+    }
 
     // ---- 2. GPU のデフォルトヒープにアップロードする ----
     std::vector<ComPtr<ID3D12Resource>> uploadBuffers;   // コピーが終わるまで保持する
@@ -582,11 +647,11 @@ void MeshShaderApp::CreateMeshResources()
         return buffer;
     };
 
-    m_vertexBuffer            = upload(mesh.vertices.data(), mesh.vertices.size() * sizeof(shader::Vertex), L"Vertices");
-    m_meshletBuffer           = upload(meshlet.meshlets.data(), meshlet.meshlets.size() * sizeof(shader::Meshlet), L"Meshlets");
-    m_uniqueVertexIndexBuffer = upload(meshlet.uniqueVertexIndices.data(), meshlet.uniqueVertexIndices.size() * sizeof(uint32_t), L"UniqueVertexIndices");
-    m_primitiveIndexBuffer    = upload(meshlet.primitiveIndices.data(), meshlet.primitiveIndices.size() * sizeof(uint32_t), L"PrimitiveIndices");
-    m_meshletBoundsBuffer     = upload(meshlet.bounds.data(), meshlet.bounds.size() * sizeof(shader::MeshletBounds), L"MeshletBounds");
+    m_vertexBuffer            = upload(vertices.data(), vertices.size() * sizeof(shader::Vertex), L"Vertices");
+    m_meshletBuffer           = upload(meshlets.data(), meshlets.size() * sizeof(shader::Meshlet), L"Meshlets");
+    m_uniqueVertexIndexBuffer = upload(uniqueVertexIndices.data(), uniqueVertexIndices.size() * sizeof(uint32_t), L"UniqueVertexIndices");
+    m_primitiveIndexBuffer    = upload(primitiveIndices.data(), primitiveIndices.size() * sizeof(uint32_t), L"PrimitiveIndices");
+    m_meshletBoundsBuffer     = upload(bounds.data(), bounds.size() * sizeof(shader::MeshletBounds), L"MeshletBounds");
 
     m_commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
@@ -773,9 +838,8 @@ void MeshShaderApp::Update(float deltaSeconds)
     constants.cullCameraPosition = XMFLOAT4(m_cullCameraPosition.x, m_cullCameraPosition.y, m_cullCameraPosition.z, 1.0f);
     std::copy(std::begin(m_cullFrustumPlanes), std::end(m_cullFrustumPlanes), constants.frustumPlanes);
     XMStoreFloat4(&constants.lightDirection, XMVector3Normalize(XMVectorSet(-0.4f, -1.0f, 0.5f, 0.0f)));
-    constants.meshletCount = m_meshletCount;
-    constants.cullFlags    = (m_settings.frustumCulling ? CULL_FLAG_FRUSTUM : 0u) | (m_settings.coneCulling ? CULL_FLAG_CONE : 0u);
-    constants.colorMode    = m_settings.colorMode;
+    constants.cullFlags = (m_settings.frustumCulling ? CULL_FLAG_FRUSTUM : 0u) | (m_settings.coneCulling ? CULL_FLAG_CONE : 0u);
+    constants.colorMode = m_settings.colorMode;
     std::memcpy(frame.mappedSceneConstants, &constants, sizeof(constants));
 
     // ---- インスタンス (t5) ----
@@ -787,10 +851,13 @@ void MeshShaderApp::Update(float deltaSeconds)
                                       XMMatrixRotationAxis(XMLoadFloat3(&p.rotationAxis), angle) *
                                       XMMatrixTranslation(p.position.x, p.position.y, p.position.z);
 
+        const MeshInfo&      mesh = m_meshes[p.meshIndex];
         shader::InstanceData data = {};
         XMStoreFloat4x4(&data.world, XMMatrixTranspose(world));
-        data.color = p.color;
-        data.scale = p.scale;
+        data.color         = p.color;
+        data.scale         = p.scale;
+        data.meshletOffset = mesh.meshletOffset;
+        data.meshletCount  = mesh.meshletCount;
         std::memcpy(&frame.mappedInstances[i], &data, sizeof(data));
     }
 }
@@ -847,16 +914,18 @@ void MeshShaderApp::Render()
     // インスタンスごとに DispatchMesh を 1 回呼ぶ（頂点バッファもインデックスバッファも使わない）
     for (uint32_t i = 0; i < static_cast<uint32_t>(m_instances.size()); ++i)
     {
+        const uint32_t meshletCount = m_meshes[m_instances[i].meshIndex].meshletCount;
+
         m_commandList->SetGraphicsRoot32BitConstant(RootDrawConstants, i, 0);
         if (useAS)
         {
             // AS あり: AS の 1 グループが AS_GROUP_SIZE 個のメッシュレットを受け持つ
-            m_commandList->DispatchMesh(dxutil::DivRoundUp(m_meshletCount, AS_GROUP_SIZE), 1, 1);
+            m_commandList->DispatchMesh(dxutil::DivRoundUp(meshletCount, AS_GROUP_SIZE), 1, 1);
         }
         else
         {
             // AS なし: メッシュレット 1 個につき MS のスレッドグループを 1 個起動する
-            m_commandList->DispatchMesh(m_meshletCount, 1, 1);
+            m_commandList->DispatchMesh(meshletCount, 1, 1);
         }
     }
 
@@ -914,7 +983,6 @@ void MeshShaderApp::ReadbackStatistics(FrameResources& frame)
     const D3D12_RANGE noWrite = { 0, 0 };
     frame.readbackBuffer->Unmap(0, &noWrite);
 
-    const uint32_t instanceCount = static_cast<uint32_t>(m_instances.size());
     if (frame.usedAmplificationShader)
     {
         m_statistics.visibleMeshlets  = data.statistics.visibleMeshlets;
@@ -923,8 +991,8 @@ void MeshShaderApp::ReadbackStatistics(FrameResources& frame)
     else
     {
         // AS なしではカリングしないので、すべて描画している
-        m_statistics.visibleMeshlets  = m_meshletCount * instanceCount;
-        m_statistics.visibleTriangles = m_triangleCount * instanceCount;
+        m_statistics.visibleMeshlets  = m_totalMeshlets;
+        m_statistics.visibleTriangles = m_totalTriangles;
     }
 
     if (data.timestamps[1] > data.timestamps[0])
@@ -960,8 +1028,8 @@ void MeshShaderApp::UpdateStatistics(double frameSeconds)
 
 void MeshShaderApp::UpdateWindowTitle()
 {
-    const uint32_t totalMeshlets  = m_meshletCount * static_cast<uint32_t>(m_instances.size());
-    const double   totalTriangles = static_cast<double>(m_triangleCount) * static_cast<double>(m_instances.size());
+    const uint32_t totalMeshlets  = m_totalMeshlets;
+    const double   totalTriangles = static_cast<double>(m_totalTriangles);
     const double   ratio          = (totalMeshlets > 0) ? 100.0 * m_statistics.visibleMeshlets / totalMeshlets : 0.0;
 
     const std::wstring mode = m_settings.useAmplificationShader

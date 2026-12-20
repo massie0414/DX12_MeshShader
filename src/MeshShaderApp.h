@@ -89,7 +89,7 @@ private:
         bool     wireframe              = false;
         bool     animate                = true;
         bool     vsync                  = true;
-        uint32_t colorMode              = COLOR_MODE_MESHLET;
+        uint32_t colorMode              = COLOR_MODE_INSTANCE;  // C キーでメッシュレットごとの色分けに切り替える
     };
 
     // 原点の周りを回るカメラ
@@ -102,9 +102,19 @@ private:
         DirectX::XMVECTOR Position() const;
     };
 
+    // 形ごとのメッシュ。メッシュレットはすべての形のぶんを 1 本のバッファに続けて入れてあり、
+    // ここにはそのうちこのメッシュが使う範囲を持つ。
+    struct MeshInfo
+    {
+        uint32_t meshletOffset = 0;     // 最初のメッシュレットの番号
+        uint32_t meshletCount  = 0;
+        uint32_t triangleCount = 0;
+    };
+
     // インスタンスの配置とアニメーションのパラメータ
     struct InstanceParams
     {
+        uint32_t          meshIndex;    // 使うメッシュ (m_meshes の番号)
         DirectX::XMFLOAT3 position;
         DirectX::XMFLOAT3 rotationAxis;
         float             rotationSpeed;
@@ -185,14 +195,15 @@ private:
     ComPtr<ID3D12RootSignature> m_rootSignature;
     ComPtr<ID3D12PipelineState> m_pipelineStates[2][2];   // [AS を使うか][ワイヤーフレームか]
 
-    // ---- メッシュとメッシュレット（デフォルトヒープ、読み取り専用）----
+    // ---- メッシュとメッシュレット（デフォルトヒープ、読み取り専用。全メッシュぶんをまとめて入れる）----
     ComPtr<ID3D12Resource> m_vertexBuffer;              // t0
     ComPtr<ID3D12Resource> m_meshletBuffer;             // t1
     ComPtr<ID3D12Resource> m_uniqueVertexIndexBuffer;   // t2
     ComPtr<ID3D12Resource> m_primitiveIndexBuffer;      // t3
     ComPtr<ID3D12Resource> m_meshletBoundsBuffer;       // t4
-    uint32_t               m_meshletCount  = 0;         // 1 メッシュあたり
-    uint32_t               m_triangleCount = 0;         // 1 メッシュあたり
+    std::vector<MeshInfo>  m_meshes;
+    uint32_t               m_totalMeshlets  = 0;        // 全インスタンスの合計
+    uint32_t               m_totalTriangles = 0;        // 全インスタンスの合計
 
     // ---- インスタンス ----
     std::vector<InstanceParams> m_instances;

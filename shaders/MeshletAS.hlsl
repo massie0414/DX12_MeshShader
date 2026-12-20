@@ -6,7 +6,7 @@
 //   見えると判定したメッシュレットの番号だけをペイロードに詰めて、
 //   DispatchMesh() でその個数ぶんのメッシュシェーダーのスレッドグループを起動する。
 //
-//   CPU 側: DispatchMesh(ceil(メッシュレット数 / AS_GROUP_SIZE), 1, 1)
+//   CPU 側: インスタンスごとに DispatchMesh(ceil(そのメッシュのメッシュレット数 / AS_GROUP_SIZE), 1, 1)
 //=============================================================================
 #include "Common.hlsli"
 
@@ -78,10 +78,11 @@ void main(uint groupThreadId : SV_GroupThreadID, uint dispatchThreadId : SV_Disp
     GroupMemoryBarrierWithGroupSync();
 
     // ---- 1 スレッド = 1 メッシュレットの可視判定 ----
-    const uint meshletIndex = dispatchThreadId;
-    if (meshletIndex < g_scene.meshletCount)
+    // dispatchThreadId は、このインスタンスのメッシュの中でのメッシュレット番号
+    const InstanceData instance = g_instances[g_draw.instanceIndex];
+    if (dispatchThreadId < instance.meshletCount)
     {
-        const InstanceData instance = g_instances[g_draw.instanceIndex];
+        const uint meshletIndex = instance.meshletOffset + dispatchThreadId;  // バッファ全体での番号
         if (IsMeshletVisible(meshletIndex, instance))
         {
             // 見えるものだけをペイロードに前詰めで書き込む

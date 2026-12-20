@@ -5,9 +5,9 @@ Direct3D 12 のメッシュシェーダーパイプラインのサンプルで�
 メッシュを小さなまとまり（**メッシュレット**）に分け、**増幅シェーダー（Amplification Shader, AS）** で描画するメッシュレットを選び、**メッシュシェーダー（Mesh Shader, MS）** で頂点と三角形を出力します。
 AS は省略することもでき、AS を使わない「MS のみ」の構成にも実行中に切り替えられます。
 
-![メッシュレットごとに色分けした表示](docs/screenshot.jpg)
+![実行画面](docs/screenshot.jpg)
 
-*メッシュレットごとに色分けして表示しています。1 個 65,536 三角形のトーラス結び目を 64 個描画しています。*
+*球・角の丸い立方体・カプセル・トーラスの 4 種類の形（どれも約 65,000 三角形）を 16 個ずつ、合計 64 個描画しています。`C` キーを押すと、メッシュレットごとの色分けに切り替わります。*
 
 ## 特徴
 
@@ -15,6 +15,7 @@ AS は省略することもでき、AS を使わない「MS のみ」の構成�
 - **AS によるカリング**: AS の 1 スレッドが 1 メッシュレットを担当して、視錐台カリングと法線コーンによる背面カリングを行い、見えるメッシュレットの分だけ MS を起動します。
 - **MS による頂点・三角形の出力**: 頂点バッファ・インデックスバッファ・入力レイアウトは使わず、StructuredBuffer から読んだデータを MS が直接出力します。
 - **AS の省略**: AS を使わない PSO も用意してあり、`Space` キーで切り替えて GPU 時間を比べられます。
+- **複数のメッシュ**: 4 種類のメッシュのメッシュレットを 1 本のバッファにまとめて置き、インスタンスごとに使うメッシュレットの範囲を渡して描き分けます。
 - **統計表示**: 実際に描画したメッシュレット数・三角形数（AS が数えた値）と GPU 時間（タイムスタンプクエリ）をウィンドウタイトルに表示します。
 - **外部ライブラリ不要**: Windows SDK だけでビルドできます（`d3dx12.h` も使っていません）。シェーダーはビルド時に DXC でコンパイルして exe に埋め込みます。
 
@@ -61,7 +62,7 @@ msbuild DX12_MeshShader.sln /p:Configuration=Release /p:Platform=x64
 | `1` | 視錐台カリングの ON / OFF |
 | `2` | 法線コーン（背面）カリングの ON / OFF |
 | `F` | カリング用のカメラを固定する（固定したままカメラを動かすと、カリングされた部分が見える） |
-| `C` | 色分けの切り替え（メッシュレットごと / インスタンスごと） |
+| `C` | 色分けの切り替え（物体ごとの色 / メッシュレットごとの色）。既定は物体ごとの色 |
 | `W` | ワイヤーフレームの ON / OFF |
 | `P` | アニメーションの一時停止 |
 | `V` | 垂直同期（VSync）の ON / OFF |
@@ -72,12 +73,12 @@ msbuild DX12_MeshShader.sln /p:Configuration=Release /p:Platform=x64
 ウィンドウタイトルには、現在のモード、描画したメッシュレット数 / 全メッシュレット数、描画した三角形数、GPU 時間、FPS が表示されます。
 
 ```
-DX12 Mesh Shader | AS+MS [視錐台:ON 背面:ON] | メッシュレット 27933/46400 (60.2%) | 三角形 2.54M/4.19M | GPU 0.30 ms | 1769 FPS | VSync OFF | ...
+DX12 Mesh Shader | AS+MS [視錐台:ON 背面:ON] | メッシュレット 22631/45920 (49.3%) | 三角形 2.07M/4.19M | GPU 0.24 ms | 2138 FPS | VSync OFF | ...
 ```
 
 ![カリングを固定してカメラを動かした様子](docs/culling_frozen.jpg)
 
-*`F` でカリング用のカメラを固定してから、カメラを上に動かした様子です。元のカメラの視錐台の外にあった結び目は丸ごと消え、残った結び目も元のカメラから裏向きだったメッシュレットが欠けています。*
+*`F` でカリング用のカメラを固定してから、カメラを上に動かした様子です。元のカメラの視錐台の外にあった物体は丸ごと消え、残った物体も元のカメラから裏向きだったメッシュレットが欠けています（`C` でメッシュレットごとの色分けにすると、欠けた単位が分かりやすくなります）。*
 
 ## 処理の流れ
 
@@ -85,7 +86,7 @@ DX12 Mesh Shader | AS+MS [視錐台:ON 背面:ON] | メッシュレット 27933/
 flowchart TB
     subgraph CPU["CPU（起動時に 1 回）"]
         direction LR
-        Mesh["メッシュ生成"] --> Build["メッシュレット分割<br/>BuildMeshlets()"] --> Upload["GPU のバッファへ転送"]
+        Mesh["メッシュ生成（4 種類）"] --> Build["メッシュレット分割<br/>BuildMeshlets()"] --> Upload["1 本のバッファにまとめて<br/>GPU へ転送"]
     end
     subgraph GPU["GPU（毎フレーム、インスタンスごとに DispatchMesh）"]
         direction LR
@@ -99,10 +100,13 @@ flowchart TB
     style AS stroke-dasharray: 5 5
 ```
 
-AS ありのときは `DispatchMesh(ceil(メッシュレット数 / 32), 1, 1)` で AS を起動し、AS が見えると判定したメッシュレットの数だけ MS が起動されます。
-AS を省略したときは `DispatchMesh(メッシュレット数, 1, 1)` で MS が直接起動され、すべてのメッシュレットを描画します。
+AS ありのときは、インスタンスごとに `DispatchMesh(ceil(そのメッシュのメッシュレット数 / 32), 1, 1)` で AS を起動し、AS が見えると判定したメッシュレットの数だけ MS が起動されます。
+AS を省略したときは `DispatchMesh(そのメッシュのメッシュレット数, 1, 1)` で MS が直接起動され、すべてのメッシュレットを描画します。
 
 ### 1. メッシュレットへの分割（CPU）
+
+分割するメッシュは [`src/MeshGenerator.cpp`](src/MeshGenerator.cpp) で生成します。
+球・角の丸い立方体・カプセルは `CreateRoundedBox()` で、立方体の 6 面を格子に分けてから角の丸い形に貼り付けて作ります（平らな部分の大きさを 0 にすると球、縦方向だけ残すとカプセルになります）。トーラスは `CreateTorus()` で作ります。
 
 [`src/MeshletBuilder.cpp`](src/MeshletBuilder.cpp) の `BuildMeshlets()` が、インデックス付きの三角形メッシュを 1 個あたり最大 **64 頂点 / 126 三角形** のメッシュレットに分割します。
 これは NVIDIA が推奨している大きさで、MS の 1 グループ（128 スレッド）で 1 スレッドが頂点 1 個・三角形 1 個を出力すれば済みます。
@@ -119,7 +123,14 @@ AS を省略したときは `DispatchMesh(メッシュレット数, 1, 1)` で M
    また、取り残されそうな三角形を早めに拾うことで、あとで小さな切れ端のメッシュレットができにくくなります。
 3. 三角形数が上限に達するか、頂点数の上限を超えずに追加できる三角形がなくなったら、メッシュレットを確定します。その境界から次の種を選んで 2. に戻ります。
 
-このサンプルのトーラス結び目（32,768 頂点 / 65,536 三角形）は **725 個** のメッシュレット（平均 61.1 頂点 / 90.4 三角形）に分割されます。
+このサンプルの 4 種類のメッシュは、次のように分割されます（実行すると、この結果を Visual Studio の出力ウィンドウにも表示します）。
+
+| 形 | 頂点 | 三角形 | メッシュレット | 1 個あたりの平均 |
+|---|---:|---:|---:|---|
+| 球 | 32,858 | 65,712 | 720 | 61.1 頂点 / 91.3 三角形 |
+| 角の丸い立方体 | 32,858 | 65,712 | 719 | 61.3 頂点 / 91.4 三角形 |
+| カプセル | 32,482 | 64,960 | 712 | 61.4 頂点 / 91.2 三角形 |
+| トーラス | 32,768 | 65,536 | 719 | 61.2 頂点 / 91.1 三角形 |
 
 あわせて、メッシュレットごとに AS のカリングで使う値を計算します。
 
@@ -135,10 +146,13 @@ GPU には次のバッファを置きます。すべてルートディスクリ�
 | t2 | `g_uniqueVertexIndices` | メッシュレット内のローカル頂点番号 → 元の頂点番号 |
 | t3 | `g_primitiveIndices` | 三角形のローカル頂点番号 3 つを 8 bit ずつ詰めた `uint` |
 | t4 | `g_meshletBounds` | カリング用のバウンディングスフィアと法線コーン |
-| t5 | `g_instances` | インスタンスごとのワールド行列と色 |
+| t5 | `g_instances` | インスタンスごとのワールド行列・色と、使うメッシュのメッシュレットの範囲（`meshletOffset`, `meshletCount`） |
 | b0 | `g_scene` | カメラ・視錐台の平面・カリングの設定など |
 | b1 | `g_draw` | 描画中のインスタンス番号（ルート定数） |
 | u0 | `g_statistics` | AS が数えた描画メッシュレット数・三角形数（統計表示用） |
+
+t0 ～ t4 には 4 種類のメッシュのデータを続けて入れてあります。メッシュレットの `vertexOffset` / `primitiveOffset` と `g_uniqueVertexIndices` の頂点番号は、まとめたバッファの中での位置にずらしてあるので、シェーダーはどのメッシュのメッシュレットも同じ方法でたどれます。
+インスタンスは、自分の使うメッシュのメッシュレットが t1 / t4 のどこからどこまでにあるか（`meshletOffset` から `meshletCount` 個）を持っています。
 
 メッシュレット `i` の三角形 `j` の、`k` 番目の頂点は次のようにたどります。
 
@@ -152,7 +166,7 @@ const Vertex  v     = g_vertices[g_uniqueVertexIndices[m.vertexOffset + local]];
 
 [`shaders/MeshletAS.hlsl`](shaders/MeshletAS.hlsl)
 
-- `[numthreads(32, 1, 1)]` で、1 グループが 32 個のメッシュレットを受け持ち、1 スレッドが 1 メッシュレットの可視判定をします。
+- `[numthreads(32, 1, 1)]` で、1 グループが 32 個のメッシュレットを受け持ち、1 スレッドが 1 メッシュレットの可視判定をします。スレッド番号はインスタンスが使うメッシュの中での番号なので、`meshletOffset` を足してバッファ全体での番号にします。
 - 見えると判定したメッシュレットの番号だけを `groupshared` のペイロードに前から詰めて書き込み（書き込む位置は `InterlockedAdd` で決めます）、最後に `DispatchMesh(見えた数, 1, 1, payload)` でその数だけ MS のスレッドグループを起動します。
 - 見えるものが 0 個なら、そのグループからは MS が 1 つも起動されません。
 
@@ -161,12 +175,16 @@ const Vertex  v     = g_vertices[g_uniqueVertexIndices[m.vertexOffset + local]];
 void main(uint groupThreadId : SV_GroupThreadID, uint dispatchThreadId : SV_DispatchThreadID)
 {
     // ...（gs_visibleCount を 0 にしてから同期）
-    const uint meshletIndex = dispatchThreadId;
-    if (meshletIndex < g_scene.meshletCount && IsMeshletVisible(meshletIndex, instance))
+    const InstanceData instance = g_instances[g_draw.instanceIndex];
+    if (dispatchThreadId < instance.meshletCount)
     {
-        uint slot;
-        InterlockedAdd(gs_visibleCount, 1, slot);
-        gs_payload.meshletIndices[slot] = meshletIndex;
+        const uint meshletIndex = instance.meshletOffset + dispatchThreadId;  // バッファ全体での番号
+        if (IsMeshletVisible(meshletIndex, instance))
+        {
+            uint slot;
+            InterlockedAdd(gs_visibleCount, 1, slot);
+            gs_payload.meshletIndices[slot] = meshletIndex;
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -187,7 +205,7 @@ void main(uint groupThreadId : SV_GroupThreadID, uint dispatchThreadId : SV_Disp
 
 - `[numthreads(128, 1, 1)]` と `[outputtopology("triangle")]` を指定し、1 グループで 1 メッシュレットを担当します。
 - 最初に `SetMeshOutputCounts(頂点数, 三角形数)` で出力する数を宣言し、スレッド `i` が頂点 `i` と三角形 `i` を書き込みます。
-- 頂点はワールド空間・クリップ空間に変換して出力します。色はメッシュレット番号のハッシュ（またはインスタンスの色）から決めます。
+- 頂点はワールド空間・クリップ空間に変換して出力します。色はふだんはインスタンスの色を使い、`C` キーでメッシュレット番号のハッシュから決めた色（メッシュレットごとの色分け）に切り替えます。
 
 ```hlsl
 [outputtopology("triangle")]
@@ -201,10 +219,11 @@ void main(
     out vertices VertexOut outVertices[MAX_MESHLET_VERTICES],
     out indices  uint3     outTriangles[MAX_MESHLET_PRIMITIVES])
 {
+    const InstanceData instance = g_instances[g_draw.instanceIndex];
 #if USE_AMPLIFICATION_SHADER
-    const uint meshletIndex = payload.meshletIndices[groupId];  // AS が選んだメッシュレット
+    const uint meshletIndex = payload.meshletIndices[groupId];   // AS が選んだメッシュレット
 #else
-    const uint meshletIndex = groupId;                          // AS なし: グループ ID がそのまま番号
+    const uint meshletIndex = instance.meshletOffset + groupId;  // AS なし: メッシュの groupId 番目
 #endif
     const Meshlet meshlet = g_meshlets[meshletIndex];
     SetMeshOutputCounts(meshlet.vertexCount, meshlet.primitiveCount);
@@ -220,7 +239,7 @@ AS は省略できます。このサンプルでは AS あり・なしの両方�
 |---|---|---|
 | PSO の AS | `MeshletAS` | 空（`{ nullptr, 0 }`） |
 | MS | `MeshletMS_WithAS`（ペイロードを受け取る） | `MeshletMS_NoAS` |
-| `DispatchMesh` の引数 | AS のグループ数 = ceil(メッシュレット数 / 32) | MS のグループ数 = メッシュレット数 |
+| `DispatchMesh` の引数 | AS のグループ数 = ceil(メッシュのメッシュレット数 / 32) | MS のグループ数 = メッシュのメッシュレット数 |
 | カリング | する | しない（すべてのメッシュレットを描画） |
 
 ペイロードを受け取るかどうかで MS の引数が変わるため、同じ `MeshletMS.hlsli` を `USE_AMPLIFICATION_SHADER` を 1 / 0 にして 2 回コンパイルしています（`MeshletMS_WithAS.hlsl` / `MeshletMS_NoAS.hlsl`）。
@@ -247,9 +266,10 @@ D3D12_PIPELINE_STATE_STREAM_DESC streamDesc = { sizeof(stream), &stream };
 device->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&pipelineState));
 ```
 
-描画には `ID3D12GraphicsCommandList6::DispatchMesh()` を使います。インスタンスごとに番号をルート定数で渡して、1 回ずつ呼びます。
+描画には `ID3D12GraphicsCommandList6::DispatchMesh()` を使います。インスタンスごとに番号をルート定数で渡し、そのインスタンスが使うメッシュのメッシュレット数に合わせて 1 回ずつ呼びます。
 
 ```cpp
+const uint32_t meshletCount = meshes[instance.meshIndex].meshletCount;  // このインスタンスの形のメッシュレット数
 commandList->SetGraphicsRoot32BitConstant(RootDrawConstants, instanceIndex, 0);
 commandList->DispatchMesh(useAS ? DivRoundUp(meshletCount, 32) : meshletCount, 1, 1);
 ```
@@ -271,15 +291,15 @@ C++ と HLSL で共有する定数と構造体（メッシュレットの上限�
 
 ## 計測例
 
-初期カメラ位置、1280×720、Release ビルド、VSync OFF での値です。GPU 時間は `DispatchMesh` の前後に置いたタイムスタンプの差です。アニメーション中なので、数値は少し揺れます。
+初期カメラ位置、1280×720、Release ビルド、VSync OFF で、`P` でアニメーションを止めて測った値です。GPU 時間は `DispatchMesh` の前後に置いたタイムスタンプの差です。
 
 | モード | 描画したメッシュレット | 描画した三角形 | GPU 時間 |
 |---|---:|---:|---:|
-| MS のみ（AS なし） | 46,400（100%） | 4.19M | 0.68 ms |
-| AS あり・カリングなし | 46,400（100%） | 4.19M | 0.47 ms |
-| AS あり・視錐台カリングのみ | 約 41,200（89%） | 3.73M | 0.43 ms |
-| AS あり・法線コーンカリングのみ | 約 31,600（68%） | 2.88M | 0.33 ms |
-| AS あり・両方（既定） | 約 28,000（60%） | 2.55M | 0.30 ms |
+| MS のみ（AS なし） | 45,920（100%） | 4.19M | 0.67 ms |
+| AS あり・カリングなし | 45,920（100%） | 4.19M | 0.45 ms |
+| AS あり・視錐台カリングのみ | 40,825（88.9%） | 3.73M | 0.41 ms |
+| AS あり・法線コーンカリングのみ | 25,320（55.1%） | 2.32M | 0.26 ms |
+| AS あり・両方（既定） | 22,631（49.3%） | 2.07M | 0.24 ms |
 
 計測環境: NVIDIA GeForce RTX 4060 Laptop GPU（ドライバー 610.88）。結果は GPU、ドライバー、カメラの位置によって変わります。
 VSync が ON だと GPU のクロックが下がって時間が長めに出るので、比べるときは `V` キーで VSync を OFF にしてください。
@@ -294,7 +314,7 @@ DX12_MeshShader/
 ├── src/
 │   ├── main.cpp                    ウィンドウの作成とメッセージループ
 │   ├── MeshShaderApp.h / .cpp      D3D12 の初期化、PSO の作成、描画、入力
-│   ├── MeshGenerator.h / .cpp      トーラス結び目メッシュの生成
+│   ├── MeshGenerator.h / .cpp      メッシュの生成（球・角の丸い立方体・カプセル・トーラス）
 │   ├── MeshletBuilder.h / .cpp     メッシュレット分割とカリング用データの計算
 │   └── DxUtil.h                    エラー処理などの小さなヘルパー
 ├── shaders/

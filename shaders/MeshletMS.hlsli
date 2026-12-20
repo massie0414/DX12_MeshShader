@@ -5,7 +5,7 @@
 //   そのメッシュレットの「頂点」と「三角形（ローカル頂点番号 x 3）」を出力する。
 //
 //   USE_AMPLIFICATION_SHADER = 1 : AS が選んだメッシュレットの番号をペイロードで受け取る
-//   USE_AMPLIFICATION_SHADER = 0 : AS なし。スレッドグループ ID がそのままメッシュレット番号
+//   USE_AMPLIFICATION_SHADER = 0 : AS なし。スレッドグループ ID がメッシュ内のメッシュレット番号
 //
 //   ペイロードを受け取るかどうかでシグネチャが変わるので、
 //   MeshletMS_WithAS.hlsl / MeshletMS_NoAS.hlsl からマクロを変えて 2 回コンパイルしている。
@@ -57,14 +57,15 @@ void main(
     out vertices VertexOut outVertices[MAX_MESHLET_VERTICES],
     out indices  uint3     outTriangles[MAX_MESHLET_PRIMITIVES])
 {
+    const InstanceData instance = g_instances[g_draw.instanceIndex];
+
 #if USE_AMPLIFICATION_SHADER
-    const uint meshletIndex = payload.meshletIndices[groupId];
+    const uint meshletIndex = payload.meshletIndices[groupId];     // AS が選んだメッシュレット（バッファ全体での番号）
 #else
-    const uint meshletIndex = groupId;
+    const uint meshletIndex = instance.meshletOffset + groupId;    // AS なし: このインスタンスのメッシュの groupId 番目
 #endif
 
-    const Meshlet      meshlet  = g_meshlets[meshletIndex];
-    const InstanceData instance = g_instances[g_draw.instanceIndex];
+    const Meshlet meshlet = g_meshlets[meshletIndex];
 
     // まず「このグループが出力する頂点数と三角形数」を宣言する（グループで 1 回）
     SetMeshOutputCounts(meshlet.vertexCount, meshlet.primitiveCount);

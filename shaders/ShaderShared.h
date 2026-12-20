@@ -24,8 +24,8 @@
 #define CULL_FLAG_CONE          0x2     // 法線コーンによる背面カリング
 
 // ---- SceneConstants::colorMode ---------------------------------------------
-#define COLOR_MODE_MESHLET      0       // メッシュレットごとに色分けする
-#define COLOR_MODE_INSTANCE     1       // インスタンスの色で普通に描く
+#define COLOR_MODE_INSTANCE     0       // 物体（インスタンス）ごとの色で普通に描く
+#define COLOR_MODE_MESHLET      1       // メッシュレットごとに色分けする（分割の様子を確かめる用）
 #define COLOR_MODE_COUNT        2
 
 // ---- 統計バッファ (u0) 内のバイトオフセット ------------------------------------
@@ -73,12 +73,16 @@ struct MeshletBounds
 };
 
 // インスタンスごとのデータ (t5)
+//   形の違う複数のメッシュのメッシュレットは 1 本のバッファ (t1, t4) に続けて入れてあり、
+//   インスタンスは自分の使うメッシュの範囲 [meshletOffset, meshletOffset + meshletCount) を持つ。
 struct InstanceData
 {
     float4x4 world;         // ワールド行列（HLSL の列優先に合わせて転置して格納）
     float4   color;         // ベースカラー（リニア）
     float    scale;         // 一様スケール（バウンディングスフィアの半径に掛ける）
-    float3   padding;
+    uint     meshletOffset; // 使うメッシュの最初のメッシュレットの番号
+    uint     meshletCount;  // 使うメッシュのメッシュレット数
+    uint     padding;
 };
 
 // シーン全体の定数 (b0)
@@ -89,10 +93,10 @@ struct SceneConstants
     float4   cullCameraPosition;    // カリング用カメラの位置（フリーズ中は固定される）
     float4   frustumPlanes[6];      // カリング用の視錐台の 6 平面（ワールド空間。xyz = 法線, w = 距離）
     float4   lightDirection;        // 平行光源の進む向き
-    uint     meshletCount;          // 1 メッシュあたりのメッシュレット数
     uint     cullFlags;             // CULL_FLAG_*
     uint     colorMode;             // COLOR_MODE_*
-    uint     padding;
+    uint     padding0;
+    uint     padding1;
 };
 
 // DispatchMesh ごとに切り替えるルート定数 (b1)
